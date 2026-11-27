@@ -300,4 +300,50 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    main()do: {mensaje}")
+            except FloodWaitError as e:
+                print(f"[!] FloodWait de Telegram: esperando {e.seconds} segundos...")
+                await asyncio.sleep(e.seconds + 1)
+                try:
+                    await client.send_message(BOT_USERNAME, mensaje)
+                    enviados_ok += 1
+                    enviadas_previas.add(linea)
+                    progreso[codigo] = sorted(enviadas_previas)
+                    guardar_progreso(progreso)
+                    print(f"[+] ({idx}/{len(pendientes)}) Enviado tras espera: {mensaje}")
+                except Exception as retry_err:
+                    errores += 1
+                    print(
+                        f"[-] ({idx}/{len(pendientes)}) Error tras reintento '{mensaje}': {retry_err}"
+                    )
+            except RPCError as e:
+                errores += 1
+                print(f"[-] ({idx}/{len(pendientes)}) Error de Telegram en '{mensaje}': {e}")
+            except Exception as e:
+                errores += 1
+                print(f"[-] ({idx}/{len(pendientes)}) Error inesperado en '{mensaje}': {e}")
+
+            if idx < len(pendientes):
+                espera = random.uniform(ESPERA_MIN, ESPERA_MAX)
+                print(f"Esperando {espera:.2f} segundos antes del siguiente envío...")
+                await asyncio.sleep(espera)
+
+        print("\n" + "=" * 50)
+        print(f"[+] Proceso terminado. Enviados: {enviados_ok} | Errores: {errores}")
+        print("=" * 50)
+
+
+def main() -> None:
+    datos = recolectar_datos_iniciales()
+    if not datos:
+        return
+
+    codigo, lineas = datos
+    try:
+        asyncio.run(enviar_mensajes(codigo, lineas))
+    except KeyboardInterrupt:
+        print("\n[!] Proceso interrumpido por el usuario (Ctrl + C). Tu progreso quedó guardado.")
+
+
+if __name__ == "__main__":
     main()
