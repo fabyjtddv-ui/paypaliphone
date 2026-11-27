@@ -1,0 +1,303 @@
+import asyncio
+import json
+from pathlib import Path
+import random
+import re
+import sys
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError, RPCError
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+# ==============================================================================
+# CONFIGURACIÓN
+# ==============================================================================
+API_ID = 37410250
+API_HASH = "1GMTUXH5R5oFTBVGEWewFiktoxKoADhvw6"
+PHONE_NUMBER = "+527733423756"
+
+BOT_USERNAME = "Aktz_ChkBot"
+ARCHIVO_DEFECTO = r"C:\Users\salva\OneDrive\Desktop\tarjetas_filtradas_01_27_en_adelante.txt"
+
+ESPERA_MIN = 40.0
+ESPERA_MAX = 50.0
+
+BASE_DIR = Path(__file__).resolve().parent
+SESSION_PATH = str(BASE_DIR / "sesion_telegram")
+PROGRESO_PATH = BASE_DIR / "progreso_envios.json"
+
+PATRON_LINEA = re.compile(r"^\d{13,19}\|\d{2}\|\d{2}\|\d{3,4}$")
+PATRON_HASH_HEX = re.compile(r"^[0-9a-f]{32}$")
+
+
+def validar_configuracion() -> None:
+    if not isinstance(API_ID, int) or API_ID <= 0:
+        print("[!] Advertencia: API_ID debe ser un número entero positivo.")
+    if not PATRON_HASH_HEX.match(API_HASH.strip()):
+        print(
+            "[!] Advertencia: API_HASH no tiene el formato estándar de 32 caracteres "
+            "hexadecimales en minúsculas de my.telegram.org. "
+            "Si Telegram devuelve ApiIdInvalidError, revisa tus credenciales en my.telegram.org."
+        )
+
+
+def cargar_progreso() -> dict[str, list[str]]:
+    if not PROGRESO_PATH.exists():
+        return {}
+    try:
+        data = json.loads(PROGRESO_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): list(v) for k, v in data.items() if isinstance(v, list)}
+    except Exception:
+        pass
+    return {}
+
+
+def guardar_progreso(progreso: dict[str, list[str]]) -> None:
+    try:
+        PROGRESO_PATH.write_text(
+            json.dumps(progreso, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        print(f"[!] No se pudo guardar el progreso en disco: {e}")
+
+
+def filtrar_lineas(
+    lineas: list[str],
+    quitar_duplicados: bool = True,
+    validar_fecha: bool = True,
+) -> list[str]:
+    limpias: list[str] = []
+    vistas: set[str] = set()
+
+    for linea in lineas:
+        item = linea.strip()
+        if not item:
+            continue
+
+        if validar_fecha:
+            if not PATRON_LINEA.match(item):
+                continue
+            partes = item.split("|")
+            mes = int(partes[1])
+            anio = int(partes[2])
+            if not (1 <= mes <= 12):
+                continue
+            if not (27 <= anio <= 35):
+                continue
+
+        if quitar_duplicados:
+            if item in vistas:
+                continue
+            vistas.add(item)
+
+        limpias.append(item)
+
+    return limpias
+
+
+def guardar_lista_archivo(lineas: list[str], ruta_salida: Path) -> None:
+    ruta_salida.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+
+
+def leer_lista_desde_consola() -> list[str]:
+    print("\nPega o escribe los elementos uno por línea.")
+    print("Cuando termines, escribe 'fin' y presiona Enter.")
+    print("-" * 50)
+
+    lineas: list[str] = []
+    while True:
+        try:
+            entrada = input().strip()
+        except EOFError:
+            break
+
+        if entrada.lower() == "fin":
+            break
+        if entrada:
+            lineas.append(entrada)
+    return lineas
+
+
+def leer_lista_desde_archivo(ruta: str) -> list[str]:
+    ruta_limpia = ruta.strip().strip('"').strip("'")
+    with open(ruta_limpia, "r", encoding="utf-8-sig") as f:
+        return [linea.strip() for linea in f if linea.strip()]
+
+
+def recolectar_datos_iniciales() -> tuple[str, list[str]] | None:
+    validar_configuracion()
+
+    print("\n" + "=" * 50)
+    print("CONFIGURACIÓN RÁPIDA DE ENVÍO (CMD)")
+    print("=" * 50)
+
+    codigo = input("Escribe el código/comando que irá antes (ej. .cp): ").strip()
+    if not codigo:
+        print("[-] No ingresaste ningún código. Saliendo...")
+        return None
+
+    print("\n¿Cómo quieres ingresar la lista?")
+    print("  1 -> Pegarla aquí en la terminal (escribiendo 'fin' al terminar)")
+    print(f"  2 -> Cargar desde el archivo por defecto ({ARCHIVO_DEFECTO})")
+    print("  3 -> Escribir otra ruta de archivo")
+    opcion = input("Elige 1, 2 o 3 [por defecto 1]: ").strip()
+
+    lineas: list[str] = []
+    if opcion in ("", "1"):
+        lineas = leer_lista_desde_consola()
+    elif opcion == "2":
+        try:
+            lineas = leer_lista_desde_archivo(ARCHIVO_DEFECTO)
+        except FileNotFoundError:
+            print(f"[-] No se encontró el archivo: {ARCHIVO_DEFECTO}")
+            return None
+        except OSError as e:
+            print(f"[-] Error al leer el archivo: {e}")
+            return None
+    elif opcion == "3":
+        ruta_custom = input("Ingresa la ruta completa del archivo .txt: ").strip()
+        try:
+            lineas = leer_lista_desde_archivo(ruta_custom)
+        except FileNotFoundError:
+            print(f"[-] No se encontró el archivo: {ruta_custom}")
+            return None
+        except OSError as e:
+            print(f"[-] Error al leer el archivo: {e}")
+            return None
+    else:
+        print("[-] Opción no válida. Elige 1, 2 o 3.")
+        return None
+
+    if not lineas:
+        print("[-] No se cargaron líneas para enviar.")
+        return None
+
+    total_original = len(lineas)
+    limpiar = (
+        input("\n¿Quitar duplicados y fechas inválidas (mes > 12 o año raro)? [S/n]: ")
+        .strip()
+        .lower()
+    )
+    if limpiar in ("", "s", "si", "sí", "y", "yes"):
+        lineas = filtrar_lineas(lineas, quitar_duplicados=True, validar_fecha=True)
+        print(f"[+] Líneas filtradas: {len(lineas)} de {total_original} originales.")
+
+        if lineas:
+            guardar_txt = (
+                input("¿Guardar la lista filtrada en un nuevo .txt? [s/N]: ")
+                .strip()
+                .lower()
+            )
+            if guardar_txt in ("s", "si", "sí", "y", "yes"):
+                salida = BASE_DIR / "lista_filtrada.txt"
+                guardar_lista_archivo(lineas, salida)
+                print(f"[+] Lista guardada en: {salida}")
+
+    if not lineas:
+        print("[-] No quedaron líneas válidas para enviar.")
+        return None
+
+    return codigo, lineas
+
+
+async def enviar_mensajes(codigo: str, lineas: list[str]) -> None:
+    progreso = cargar_progreso()
+    enviadas_previas = set(progreso.get(codigo, []))
+
+    pendientes = [ln for ln in lineas if ln not in enviadas_previas]
+    omitidas = len(lineas) - len(pendientes)
+
+    if omitidas > 0:
+        print(f"\n[*] Se omitirán {omitidas} líneas ya enviadas anteriormente con '{codigo}'.")
+        reiniciar = input("¿Deseas reiniciar el historial para este código? [s/N]: ").strip().lower()
+        if reiniciar in ("s", "si", "sí", "y", "yes"):
+            enviadas_previas.clear()
+            progreso[codigo] = []
+            guardar_progreso(progreso)
+            pendientes = list(lineas)
+
+    if not pendientes:
+        print("[+] Todas las líneas de esta lista ya fueron enviadas con este código.")
+        return
+
+    client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+
+    await client.start(
+        phone=lambda: PHONE_NUMBER,
+        code_callback=lambda: input("Ingresa el código que llegó a Telegram: ").strip(),
+        password=lambda: input(
+            "Ingresa tu contraseña en dos pasos (2FA, si aplica): "
+        ).strip(),
+    )
+
+    enviados_ok = 0
+    errores = 0
+
+    async with client:
+        print("\n" + "=" * 50)
+        print(f"Código: '{codigo}' | Pendientes: {len(pendientes)} -> @{BOT_USERNAME}")
+        print(f"Sesión: {SESSION_PATH}.session")
+        print("=" * 50)
+
+        for idx, linea in enumerate(pendientes, 1):
+            mensaje = f"{codigo} {linea}"
+            try:
+                await client.send_message(BOT_USERNAME, mensaje)
+                enviados_ok += 1
+                enviadas_previas.add(linea)
+                progreso[codigo] = sorted(enviadas_previas)
+                guardar_progreso(progreso)
+                print(f"[+] ({idx}/{len(pendientes)}) Enviado: {mensaje}")
+            except FloodWaitError as e:
+                print(f"[!] FloodWait de Telegram: esperando {e.seconds} segundos...")
+                await asyncio.sleep(e.seconds + 1)
+                try:
+                    await client.send_message(BOT_USERNAME, mensaje)
+                    enviados_ok += 1
+                    enviadas_previas.add(linea)
+                    progreso[codigo] = sorted(enviadas_previas)
+                    guardar_progreso(progreso)
+                    print(f"[+] ({idx}/{len(pendientes)}) Enviado tras espera: {mensaje}")
+                except Exception as retry_err:
+                    errores += 1
+                    print(
+                        f"[-] ({idx}/{len(pendientes)}) Error tras reintento '{mensaje}': {retry_err}"
+                    )
+            except RPCError as e:
+                errores += 1
+                print(f"[-] ({idx}/{len(pendientes)}) Error de Telegram en '{mensaje}': {e}")
+            except Exception as e:
+                errores += 1
+                print(f"[-] ({idx}/{len(pendientes)}) Error inesperado en '{mensaje}': {e}")
+
+            if idx < len(pendientes):
+                espera = random.uniform(ESPERA_MIN, ESPERA_MAX)
+                print(f"Esperando {espera:.2f} segundos antes del siguiente envío...")
+                await asyncio.sleep(espera)
+
+        print("\n" + "=" * 50)
+        print(f"[+] Proceso terminado. Enviados: {enviados_ok} | Errores: {errores}")
+        print("=" * 50)
+
+
+def main() -> None:
+    datos = recolectar_datos_iniciales()
+    if not datos:
+        return
+
+    codigo, lineas = datos
+    try:
+        asyncio.run(enviar_mensajes(codigo, lineas))
+    except KeyboardInterrupt:
+        print("\n[!] Proceso interrumpido por el usuario (Ctrl + C). Tu progreso quedó guardado.")
+
+
+if __name__ == "__main__":
+    main()
